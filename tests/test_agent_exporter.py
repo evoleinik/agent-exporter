@@ -38,6 +38,8 @@ class FakeProc:
             f.write(b"\0".join(a.encode() for a in argv) + b"\0")
         with open(os.path.join(d, "environ"), "wb") as f:
             f.write(b"\0".join(f"{k}={v}".encode() for k, v in (env or {}).items()))
+        with open(os.path.join(d, "status"), "w") as f:
+            f.write("Name:\tx\nUid:" + f"\t{os.getuid()}" * 4 + "\n")
         if exe:
             os.symlink(exe, os.path.join(d, "exe"))
         if cwd:

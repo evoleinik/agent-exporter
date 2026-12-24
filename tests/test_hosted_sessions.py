@@ -151,12 +151,18 @@ def test_working_series_by_agent(tmp_path):
     assert 'agent_working_sessions{agent="opencode"} 0\n' in text
 
 
-def test_another_users_codex_home_is_never_read(tmp_path, monkeypatch):
-    """With --all-users as root, that user picks CODEX_HOME, so it could point at any file."""
+@pytest.mark.parametrize("uids", ["{other} {me} {me} {me}", "{other} {other} {other} {other}", None])
+def test_another_users_codex_home_is_never_read(tmp_path, uids):
+    """With --all-users as root, that user picks CODEX_HOME, so it could point at any file.
+    A setuid program that user started has our effective uid and still carries their real one."""
     home = tmp_path / "codex-app"
     FakeProc(tmp_path / "proc").add(60, ["codex", "app-server"], env={"CODEX_HOME": str(home)})
     rollout(home, "done", ["task_complete"], age=100, cwd="/w/secret")
-    monkeypatch.setattr(ae.os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
+    status = tmp_path / "proc" / "60" / "status"
+    if uids:
+        status.write_text("Uid:\t" + uids.format(me=os.getuid(), other=os.getuid() + 1).replace(" ", "\t") + "\n")
+    else:
+        status.unlink()
     snap = snap_of(tmp_path, all_users=True)
     assert sum(snap["status"].values()) == 1  # the process still counts
     assert "secret" not in ae.render_prom(snap)

@@ -235,11 +235,15 @@ def read_procs(proc: str, uid: int | None) -> tuple[dict[int, Proc], int]:
     return out, clk
 
 
-def proc_uid(proc: str, pid: int) -> int | None:
+def is_ours_process(proc: str, pid: int) -> bool:
+    """True when all four of the process's uids are ours. The owner of /proc/PID shows only the
+    effective one, which a setuid program shares with us whoever started it."""
     try:
-        return os.stat(os.path.join(proc, str(pid))).st_uid
-    except OSError:
-        return None
+        with open(os.path.join(proc, str(pid), "status")) as f:
+            uids = next(line for line in f if line.startswith("Uid:")).split()[1:]
+    except (OSError, StopIteration):
+        return False
+    return uids == [str(os.getuid())] * 4
 
 
 def read_env(proc: str, pid: int) -> dict[str, str]:
@@ -608,7 +612,7 @@ def snapshot(args, now: float, prev: dict) -> tuple[dict, dict]:
         if procs[pid].agent != "codex" or "app-server" not in procs[pid].argv[1:]:
             continue
         # Only our own: with --all-users, another user could point CODEX_HOME at any file.
-        if proc_uid(args.proc, pid) == os.getuid():
+        if is_ours_process(args.proc, pid):
             home = read_env(args.proc, pid).get("CODEX_HOME") or os.path.expanduser("~/.codex")
             hosted[pid] = codex_sessions(home, now, args.stale_after, args.working_timeout)
 
