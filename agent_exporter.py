@@ -235,6 +235,13 @@ def read_procs(proc: str, uid: int | None) -> tuple[dict[int, Proc], int]:
     return out, clk
 
 
+def proc_uid(proc: str, pid: int) -> int | None:
+    try:
+        return os.stat(os.path.join(proc, str(pid))).st_uid
+    except OSError:
+        return None
+
+
 def read_env(proc: str, pid: int) -> dict[str, str]:
     try:
         with open(os.path.join(proc, str(pid), "environ"), "rb") as f:
@@ -420,6 +427,8 @@ def opencode_sessions(service: dict, timeout: float, now: float, max_age: float)
             busy[root_of(sid)] = busy.get(root_of(sid)) or reason
         out = []
         for sid, s in sessions.items():
+            if not SESSION_ID.fullmatch(sid):
+                continue
             t = s["time"]
             if sid in busy:
                 state, ts = ("waiting" if busy[sid] else "working"), t["updated"] / 1000
@@ -433,7 +442,7 @@ def opencode_sessions(service: dict, timeout: float, now: float, max_age: float)
             out.append({"state": state, "ts": ts, "reason": busy.get(sid), "session_id": sid,
                         "name": session_name(title or (s.get("location") or {}).get("directory"), sid)})
         return out
-    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
 
@@ -448,7 +457,7 @@ def codex_turn_state(path: str) -> str:
             continue
         try:
             kind = json.loads(line)["payload"]["type"]
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             continue
         if kind in ("task_complete", "turn_aborted"):
             return "idle"
@@ -468,15 +477,15 @@ def codex_sessions(home: str, now: float, max_age: float, working_timeout: float
                 if not name.endswith(".jsonl") or now - ts >= max_age:
                     continue
                 with open(path, "rb") as f:
-                    meta = json.loads(f.readline())["payload"]
-                if isinstance(meta.get("source"), dict):
-                    continue  # a subagent
+                    meta = json.loads(f.readline(CODEX_TAIL))["payload"]
+                sid = str(meta.get("id"))
+                if isinstance(meta.get("source"), dict) or not SESSION_ID.fullmatch(sid):
+                    continue  # a subagent, or not a session file
                 state = codex_turn_state(path)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 continue
             if now - ts >= working_timeout:
                 state = "idle"
-            sid = str(meta.get("id") or name)
             out.append({"state": state, "ts": ts, "reason": None, "session_id": sid,
                         "name": session_name(meta.get("cwd"), sid)})
     return out
@@ -596,7 +605,10 @@ def snapshot(args, now: float, prev: dict) -> tuple[dict, dict]:
                 if procs[pid].agent == "opencode" and "--standalone" not in procs[pid].argv and pid not in hooks:
                     hosted.setdefault(pid, [])
     for pid in group_rss:
-        if procs[pid].agent == "codex" and "app-server" in procs[pid].argv[1:]:
+        if procs[pid].agent != "codex" or "app-server" not in procs[pid].argv[1:]:
+            continue
+        # Only our own: with --all-users, another user could point CODEX_HOME at any file.
+        if proc_uid(args.proc, pid) == os.getuid():
             home = read_env(args.proc, pid).get("CODEX_HOME") or os.path.expanduser("~/.codex")
             hosted[pid] = codex_sessions(home, now, args.stale_after, args.working_timeout)
 

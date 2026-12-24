@@ -149,3 +149,30 @@ def test_working_series_by_agent(tmp_path):
     assert 'agent_working_sessions{agent="codex"} 1\n' in text
     assert 'agent_working_sessions{agent="claude"} 0\n' in text
     assert 'agent_working_sessions{agent="opencode"} 0\n' in text
+
+
+def test_another_users_codex_home_is_never_read(tmp_path, monkeypatch):
+    """With --all-users as root, that user picks CODEX_HOME, so it could point at any file."""
+    home = tmp_path / "codex-app"
+    FakeProc(tmp_path / "proc").add(60, ["codex", "app-server"], env={"CODEX_HOME": str(home)})
+    rollout(home, "done", ["task_complete"], age=100, cwd="/w/secret")
+    monkeypatch.setattr(ae.os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
+    snap = snap_of(tmp_path, all_users=True)
+    assert sum(snap["status"].values()) == 1  # the process still counts
+    assert "secret" not in ae.render_prom(snap)
+
+
+def test_bad_codex_files_neither_break_the_run_nor_the_output(tmp_path):
+    home = tmp_path / "codex-app"
+    FakeProc(tmp_path / "proc").add(60, ["codex", "app-server"], env={"CODEX_HOME": str(home)})
+    rollout(home, 'a"} 1\nx', ["task_complete"], age=100, cwd=None).rename(home / "sessions" / "evil.jsonl")
+    rollout(home, "good", ["task_complete"], age=100, cwd="/w/good")
+    (home / "sessions" / "deep.jsonl").write_text("[" * 200_000)
+    os.utime(home / "sessions" / "deep.jsonl", (NOW - 9, NOW - 9))
+    assert [s["name"] for s in snap_of(tmp_path)["your_turn"]] == ["good"]
+
+
+def test_opencode_session_with_a_bad_id_is_skipped(tmp_path, opencode):
+    FakeProc(tmp_path / "proc").add(50, ["opencode", "serve"])
+    opencode.sessions = [oc('x"} 1\ny', "", idle_for=60), oc("ses_ok", "fine", idle_for=60)]
+    assert [s["name"] for s in snap_of(tmp_path, opencode)["your_turn"]] == ["fine"]
