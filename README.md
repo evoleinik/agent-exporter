@@ -16,8 +16,9 @@ drawn by its own code from sample data. N counts sessions that need you. T count
 W graphs working sessions, with a cyan median per 16 minutes.*
 
 It reads `/proc`, the modification dates of Claude Code transcripts, small state files written by
-agent hooks, and ollama's local API. It never opens a transcript or reads its contents. Python
-3.10+, standard library only.
+agent hooks, OpenCode 2's local API and ollama's local API. It never opens a Claude transcript. In
+Codex Desktop's session files it looks only at the header and the turn start and end markers.
+Python 3.10+, standard library only.
 
 ## Why
 
@@ -31,7 +32,7 @@ process an agent had left at 100% CPU for 3.5 days.
 
 ```bash
 uv tool install --editable .        # or: pipx install .
-agent-exporter install-hooks        # Claude Code; add --agent codex|gemini|opencode for the others
+agent-exporter install-hooks        # Claude Code; add --agent codex|gemini for the others
 agent-exporter show                 # print the snapshot; writes nothing
 ```
 
@@ -42,6 +43,7 @@ agent-exporter show                 # print the snapshot; writes nothing
 | `agent_processes{agent}` | Running agent sessions. A wrapper and its native binary count once. |
 | `agent_memory_bytes{agent}` | Resident memory of those processes. |
 | `agent_sessions{status}` | Sessions that are `working`, `needs_you`, `your_turn` or `stale` (no activity for `--stale-after`, default 24h). Each session is in exactly one. |
+| `agent_working_sessions{agent}` | The `working` sessions again, split by agent. |
 | `agent_stale_memory_bytes` | Memory the stale sessions hold. |
 | `agent_needs_you_session_seconds{reason,session}` | How long each session that needs you has waited, and why: permission, question, plan, input or form. At most 5. |
 | `agent_needs_you_longest_seconds` | The longest of those waits. |
@@ -58,10 +60,17 @@ How activity is judged:
    session starts working, needs you (a permission, a question, a plan to approve) or finishes.
    Claude Code also gets its transcript's last write time and its own `~/.claude/sessions` record. The session id comes
    from the environment of a child process (an MCP server), and the file is only `stat()`-ed.
-2. Other agents, or a session with no hook evidence: CPU use between two runs above `--active-cpu`
+2. One server process can hold many sessions, and each one counts. OpenCode 2's service is asked over
+   its local API (address and password from `~/.local/state/opencode/service.json`), which also
+   tells when a permission or a form waits on you. Its `opencode run` clients add memory, not
+   sessions. Codex Desktop's `app-server` is judged by the session files under its `CODEX_HOME`,
+   and shows working or your turn. Subagents count as part of their main session. A finished
+   session older than `--stale-after` is history here, not stale, because it holds no memory.
+3. `codex exec` and `opencode run` without a service work until they exit.
+4. Other agents, or a session with no hook evidence: CPU use between two runs above `--active-cpu`
    (default 0.05 cores). Claude's CPU is not trusted when better evidence exists, because every
    session wakes up at once when `settings.json` changes.
-3. With no evidence at all, a process is judged from when the exporter first saw it. So a codex
+5. With no evidence at all, a process is judged from when the exporter first saw it. So a codex
    session only becomes stale after the exporter has watched it idle for the full period.
 
 Runs less than 5 seconds apart are not compared, because tick rounding fakes CPU rates. A busy
@@ -78,7 +87,7 @@ uv tool install --editable .   # editable: the service always runs this folder's
 agent-exporter install-hooks              # adds async hooks to ~/.claude/settings.json, with a backup
 agent-exporter install-hooks --agent codex      # ~/.codex/hooks.json; then trust them once in codex /hooks
 agent-exporter install-hooks --agent gemini     # ~/.gemini/settings.json
-agent-exporter install-hooks --agent opencode   # ~/.config/opencode/plugins/agent-exporter.js
+agent-exporter install-hooks --agent opencode   # OpenCode 1 only; OpenCode 2 needs no hook
 cp systemd/agent-exporter.service ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now agent-exporter
 ```
@@ -94,7 +103,7 @@ samples live in `$XDG_RUNTIME_DIR/agent-exporter`. User services need lingering
 | Claude Code | `~/.claude/settings.json` | SessionStart, UserPromptSubmit, PreToolUse (AskUserQuestion, ExitPlanMode), PermissionRequest, PostToolUse, Notification, Stop, SessionEnd | Async, so Claude never waits. |
 | Codex | `~/.codex/hooks.json` | SessionStart, UserPromptSubmit, PermissionRequest, PostToolUse, Stop, SessionEnd | Codex skips async hooks, so these run in turn (about 45 ms each). A new or changed hook runs only after you trust it once in Codex's `/hooks` screen. |
 | Gemini CLI | `~/.gemini/settings.json` | SessionStart, BeforeAgent, BeforeTool (ask_user, exit_plan_mode), AfterTool, Notification (ToolPermission), AfterAgent, SessionEnd | Timeouts are in milliseconds. Hooks are on by default. |
-| OpenCode | `~/.config/opencode/plugins/agent-exporter.js` | session.status, session.idle, session.error, session.deleted, permission.asked and .replied, question.asked, .replied and .rejected | A plugin. It skips subagent sessions, and sends its own pid and a timestamp, because its helper processes can finish out of order or outlive OpenCode. |
+| OpenCode 1 | `~/.config/opencode/plugins/agent-exporter.js` | session.status, session.idle, session.error, session.deleted, permission.asked and .replied, question.asked, .replied and .rejected | A plugin. It skips subagent sessions, and sends its own pid and a timestamp, because its helper processes can finish out of order or outlive OpenCode. |
 
 Checked against Codex 0.145, Gemini CLI 0.52 and OpenCode 1.17 on 2026-11-01: a one-line prompt
 through each produced the events above, tied to the right process. `uninstall-hooks --agent NAME`
@@ -159,6 +168,10 @@ Exit codes: 0 success, 1 the file could not be written, 2 bad arguments.
 
 - Linux only for the process scan. On macOS only `scripts/mem-pressure.sh` runs.
 - Charting needs Beszel with the unmerged custom-metrics pull request #2562.
+- OpenCode 2 cannot load the OpenCode 1 plugin and does not need it. Remove an old one with
+  `agent-exporter uninstall-hooks --agent opencode`.
+- A Codex Desktop thread waiting for a permission shows as working, because its session file does
+  not say so. Trusted hooks do not help there: one server process runs every thread.
 - Agents without hooks (aider, Cursor CLI, Goose, Amp, pi and others) get working, your turn and
   stale from CPU use only. They never show "needs you".
 - Hook event names follow each agent's current release and can change. The tests pin the names

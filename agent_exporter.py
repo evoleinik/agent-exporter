@@ -2,13 +2,15 @@
 """agent-exporter: AI agent metrics for a Linux box, written as a Prometheus text file.
 
 It reads /proc, the modification dates of Claude Code transcripts (never their contents),
-small state files that agent hooks write (Claude Code, Codex, Gemini CLI, OpenCode), and
+small state files that agent hooks write (Claude Code, Codex, Gemini CLI, OpenCode), the turn
+markers in Codex Desktop's session files, OpenCode 2's local API, and
 ollama's local API. It writes a few
 gauges that Beszel's custom metrics (henrygd/beszel#2562) can chart.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import json
 import os
@@ -24,7 +26,7 @@ __version__ = "0.1.0"
 
 KNOWN_AGENTS = ("claude", "codex", "gemini", "pi", "opencode", "aider", "cursor-agent",
                 "goose", "amp", "qwen", "crush", "copilot")
-DEFAULT_AGENTS = ("claude", "codex")
+DEFAULT_AGENTS = ("claude", "codex", "opencode")
 INTERPRETERS = ("node", "bun", "deno", "python", "python3")
 PACKAGE_HINTS = (("/@anthropic-ai/claude-code/", "claude"), ("/@openai/codex/", "codex"),
                  ("/@google/gemini-cli/", "gemini"))
@@ -36,6 +38,7 @@ AGENT_ENV_MARKERS = ("CLAUDECODE", "AI_AGENT", "PI_CODING_AGENT", "CODEX_SANDBOX
 STATES = ("working", "waiting", "idle")  # what a hook file records
 # What a session is, from the person's side. Every session is in exactly one.
 STATUSES = ("working", "needs_you", "your_turn", "stale")
+HOSTED_STATUS = {"working": "working", "waiting": "needs_you", "idle": "your_turn"}
 REASONS = ("permission", "question", "plan", "input", "form")
 NOTIFICATION_REASONS = {"permission_prompt": "permission", "agent_needs_input": "input",
                         "elicitation_dialog": "form", "elicitation_url_dialog": "form",
@@ -63,6 +66,7 @@ WORKING_TIMEOUT = 1800  # a "working" session with no sign of life this long was
 RECENT = 60  # seconds; activity this fresh means a session without hooks is working
 MAX_WAITING_SERIES = 5  # one series per waiting session; Beszel keeps 64 series per machine
 TRANSCRIPT_RETRY = 600  # seconds before searching again for a transcript that was not found
+CODEX_TAIL = 262144  # bytes read from the end of a Codex session file
 MIN_SAMPLE = 5.0  # seconds; a shorter gap between runs turns tick rounding into fake CPU rates
 
 
@@ -78,6 +82,11 @@ def runtime_home() -> str:
     # XDG_RUNTIME_DIR (from cron, for example), so fall back to the standard per-user path.
     base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     return os.path.join(base, "agent-exporter") if os.path.isdir(base) else state_home()
+
+
+def opencode_service_file() -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "opencode", "service.json")
 
 
 def claude_home() -> str:
@@ -377,6 +386,107 @@ def read_hook_sessions(sessions_dir: str) -> list[dict]:
     return out
 
 
+# ---------- servers that hold many sessions ----------
+# Each reader returns main sessions only, as {"state", "ts", "reason", "name", "session_id"}. A
+# subagent is part of its main session.
+
+def opencode_sessions(service: dict, timeout: float, now: float, max_age: float) -> list[dict] | None:
+    """Sessions of OpenCode 2's service, from its own API. None when it cannot be read."""
+    login = base64.b64encode(f"opencode:{service.get('password', '')}".encode()).decode()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def get(path: str):
+        req = urllib.request.Request(str(service["url"]) + path, headers={"Authorization": "Basic " + login})
+        with opener.open(req, timeout=timeout) as r:
+            return json.load(r)["data"]
+
+    try:
+        active = get("/api/session/active")
+        sessions = {s["id"]: s for s in get("/api/session?limit=200")}
+        for sid in active:
+            if sid not in sessions:
+                sessions[sid] = get("/api/session/" + sid)
+
+        def root_of(sid: str) -> str:
+            hops = 0
+            while hops < 16 and (sessions.get(sid) or {}).get("parentID") in sessions:
+                sid, hops = sessions[sid]["parentID"], hops + 1
+            return sid
+
+        busy: dict[str, str | None] = {}  # main session -> why it needs you, or None
+        for sid in active:
+            reason = "permission" if get(f"/api/session/{sid}/permission") else \
+                "form" if get(f"/api/session/{sid}/form") else None
+            busy[root_of(sid)] = busy.get(root_of(sid)) or reason
+        out = []
+        for sid, s in sessions.items():
+            t = s["time"]
+            if sid in busy:
+                state, ts = ("waiting" if busy[sid] else "working"), t["updated"] / 1000
+            elif s.get("parentID") or t.get("archived"):
+                continue
+            else:
+                state, ts = "idle", (t.get("idle") or t["updated"]) / 1000
+                if now - ts >= max_age:
+                    continue  # history: nothing is open and no memory is held
+            title = str(s.get("title") or "").replace("/", " ")
+            out.append({"state": state, "ts": ts, "reason": busy.get(sid), "session_id": sid,
+                        "name": session_name(title or (s.get("location") or {}).get("directory"), sid)})
+        return out
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def codex_turn_state(path: str) -> str:
+    """working or idle, from the last turn marker in a Codex session file. Reads only its tail."""
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - CODEX_TAIL))
+        tail = f.read().split(b"\n")
+    for line in reversed(tail):
+        if b'"event_msg"' not in line:
+            continue
+        try:
+            kind = json.loads(line)["payload"]["type"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if kind in ("task_complete", "turn_aborted"):
+            return "idle"
+        if kind == "task_started":
+            return "working"
+    return "working"  # a turn so long that its start is out of reach
+
+
+def codex_sessions(home: str, now: float, max_age: float, working_timeout: float) -> list[dict]:
+    """Threads of a Codex app-server, from the session files it writes under CODEX_HOME."""
+    out = []
+    for folder, _, names in os.walk(os.path.join(home, "sessions")):
+        for name in names:
+            path = os.path.join(folder, name)
+            try:
+                ts = os.stat(path).st_mtime
+                if not name.endswith(".jsonl") or now - ts >= max_age:
+                    continue
+                with open(path, "rb") as f:
+                    meta = json.loads(f.readline())["payload"]
+                if isinstance(meta.get("source"), dict):
+                    continue  # a subagent
+                state = codex_turn_state(path)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if now - ts >= working_timeout:
+                state = "idle"
+            sid = str(meta.get("id") or name)
+            out.append({"state": state, "ts": ts, "reason": None, "session_id": sid,
+                        "name": session_name(meta.get("cwd"), sid)})
+    return out
+
+
+def one_shot(p: Proc) -> bool:
+    """`codex exec` and `opencode run` take one prompt and exit, so while they live they work."""
+    return (p.agent == "codex" and "exec" in p.argv[1:]) or (p.agent == "opencode" and "run" in p.argv[1:2])
+
+
 # ---------- ollama ----------
 
 def ollama_stats(url: str, timeout: float) -> dict | None:
@@ -475,16 +585,55 @@ def snapshot(args, now: float, prev: dict) -> tuple[dict, dict]:
     claude_status = read_claude_status(args.claude_dir)
     CLAUDE_STATES = {"busy": "working", "waiting": "waiting", "idle": "idle"}
 
+    # Servers: their sessions replace the server process itself.
+    hosted: dict[int, list[dict]] = {}
+    service = load_json(args.opencode_service)
+    if isinstance(service, dict) and service.get("pid") in group_rss and procs[service["pid"]].agent == "opencode":
+        found = opencode_sessions(service, args.timeout, now, args.stale_after)
+        if found is not None:
+            hosted[service["pid"]] = found
+            for pid in group_rss:  # its clients show the same sessions
+                if procs[pid].agent == "opencode" and "--standalone" not in procs[pid].argv and pid not in hooks:
+                    hosted.setdefault(pid, [])
+    for pid in group_rss:
+        if procs[pid].agent == "codex" and "app-server" in procs[pid].argv[1:]:
+            home = read_env(args.proc, pid).get("CODEX_HOME") or os.path.expanduser("~/.codex")
+            hosted[pid] = codex_sessions(home, now, args.stale_after, args.working_timeout)
+
     agents = {name: {"processes": 0, "memory_bytes": 0, "stale": 0, "stale_memory_bytes": 0}
               for name in args.agents}
+    working = {name: 0 for name in args.agents}
     status = {k: 0 for k in STATUSES}
     needs_you, your_turn, stale, sessions_out = [], [], [], []
+
+    def add_session(p: Proc, st: str, name: str, idle: float, rss: int, h: dict, sid: str | None) -> None:
+        status[st] += 1
+        sessions_out.append({"pid": p.pid, "agent": p.agent, "status": st, "name": name,
+                             "idle_seconds": round(idle), "memory_bytes": rss})
+        if st == "working":
+            working[p.agent] = working.get(p.agent, 0) + 1
+        elif st == "needs_you":
+            needs_you.append({"name": name, "reason": h.get("reason") or "input", "agent": p.agent,
+                              "seconds": round(now - h["ts"]), "session_id": h.get("session_id")})
+        elif st == "your_turn":
+            your_turn.append({"name": name, "agent": p.agent, "seconds": round(idle),
+                              "session_id": h.get("session_id") or sid})
+        elif st == "stale":
+            agents[p.agent]["stale"] += 1
+            agents[p.agent]["stale_memory_bytes"] += rss
+            stale.append({"pid": p.pid, "agent": p.agent, "idle_seconds": round(idle),
+                          "memory_bytes": rss, "session_id": sid, "name": name})
+
     for pid, rss in group_rss.items():
         p = procs[pid]
         a = agents.setdefault(p.agent, {"processes": 0, "memory_bytes": 0, "stale": 0,
                                         "stale_memory_bytes": 0})
         a["processes"] += 1
         a["memory_bytes"] += rss
+        if pid in hosted:
+            for h in hosted[pid]:
+                add_session(p, HOSTED_STATUS[h["state"]], h["name"], now - h["ts"], 0, h, h["session_id"])
+            continue
         h = hooks.get(pid)
         own = claude_status.get(pid) if p.agent == "claude" else None
         if own and str(own.get("procStart")) != str(p.start_ticks):
@@ -511,12 +660,13 @@ def snapshot(args, now: float, prev: dict) -> tuple[dict, dict]:
             st = "working" if idle < args.working_timeout or tool_running(p, h["ts"]) else "your_turn"
         elif h:
             st = "your_turn"
+        elif one_shot(p):
+            st = "working"
         else:
             # Without hooks, working needs fresh activity; first sighting and old background
             # shells are not proof.
             seen = [t for t in (exact, group_active.get(pid)) if t]
             st = "working" if any(now - t < RECENT for t in seen) else "your_turn"
-        status[st] += 1
         try:
             cwd = os.readlink(os.path.join(args.proc, str(pid), "cwd"))
         except OSError:
@@ -524,19 +674,7 @@ def snapshot(args, now: float, prev: dict) -> tuple[dict, dict]:
         title = (own or {}).get("name") if own else None
         name = (session_name(title, "") if isinstance(title, str) and title.strip() else None) \
             or (h or {}).get("name") or session_name(cwd, sids.get(pid) or str(pid))
-        sessions_out.append({"pid": pid, "agent": p.agent, "status": st, "name": name,
-                             "idle_seconds": round(idle), "memory_bytes": rss})
-        if st == "needs_you":
-            needs_you.append({"name": name, "reason": h.get("reason") or "input", "agent": p.agent,
-                              "seconds": round(now - h["ts"]), "session_id": h.get("session_id")})
-        elif st == "your_turn":
-            your_turn.append({"name": name, "agent": p.agent, "seconds": round(idle),
-                              "session_id": (h or {}).get("session_id") or sids.get(pid)})
-        elif st == "stale":
-            a["stale"] += 1
-            a["stale_memory_bytes"] += rss
-            stale.append({"pid": pid, "agent": p.agent, "idle_seconds": round(idle),
-                          "memory_bytes": rss, "session_id": sids.get(pid), "name": name})
+        add_session(p, st, name, idle, rss, h or {}, sids.get(pid))
 
     agent_pids = {p.pid for p in procs.values() if p.agent}
 
@@ -565,6 +703,7 @@ def snapshot(args, now: float, prev: dict) -> tuple[dict, dict]:
         "time": round(now, 3),
         "agents": agents,
         "status": status,
+        "working_by_agent": working,
         "needs_you": sorted(needs_you, key=lambda w: -w["seconds"]),
         "your_turn": sorted(your_turn, key=lambda w: -w["seconds"]),
         "sessions": sorted(sessions_out, key=lambda x: (STATUSES.index(x["status"]), x["idle_seconds"])),
@@ -600,6 +739,8 @@ def render_prom(snap: dict) -> str:
     family("agent_sessions", "Agent sessions by status: working, needs you, your turn, stale. "
            "Each session is in exactly one.",
            [({"status": st}, snap["status"][st]) for st in STATUSES])
+    family("agent_working_sessions", "Working agent sessions, by agent.",
+           [({"agent": n}, count) for n, count in snap["working_by_agent"].items()])
     family("agent_needs_you_longest_seconds", "How long the longest-waiting session has needed you.",
            [({}, snap["needs_you"][0]["seconds"] if snap["needs_you"] else 0)])
     shown, used = [], set()
@@ -1057,8 +1198,9 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--ollama-url", default="http://127.0.0.1:11434",
                          help="ollama API base URL, empty to skip (default: %(default)s)")
     collect.add_argument("--timeout", type=float, default=1.0,
-                         help="seconds to wait for ollama (default: %(default)s)")
+                         help="seconds to wait for ollama and OpenCode (default: %(default)s)")
     collect.add_argument("--claude-dir", default=claude_home(), help=argparse.SUPPRESS)
+    collect.add_argument("--opencode-service", default=opencode_service_file(), help=argparse.SUPPRESS)
     collect.add_argument("--all-users", action="store_true",
                          help="scan every user's processes (needs root)")
     collect.add_argument("--json", action="store_true", help="print the snapshot as JSON")

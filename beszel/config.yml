@@ -9,8 +9,19 @@ metrics:
       display_names:
         agent_processes_claude: Claude Code
         agent_processes_codex: Codex
+        agent_processes_opencode: OpenCode
+        agent_processes_pi: Pi
+        agent_processes_gemini: Gemini CLI
         agent_memory_bytes_claude: Claude Code
         agent_memory_bytes_codex: Codex
+        agent_memory_bytes_opencode: OpenCode
+        agent_memory_bytes_pi: Pi
+        agent_memory_bytes_gemini: Gemini CLI
+        agent_working_sessions_claude: Claude Code
+        agent_working_sessions_codex: Codex
+        agent_working_sessions_opencode: OpenCode
+        agent_working_sessions_pi: Pi
+        agent_working_sessions_gemini: Gemini CLI
         agent_stale_memory_bytes: Held by stale sessions
         agent_sessions_working: Working
         agent_sessions_needs_you: Needs you

@@ -64,7 +64,7 @@ def make_args(tmp_path, **kw):
         proc=str(tmp_path / "proc"), runtime_dir=str(tmp_path / "rt"),
         claude_dir=str(tmp_path / "claude"), all_users=False, agents=("claude", "codex"),
         stale_after=86400.0, runaway_after=3600.0, runaway_cpu=0.9, active_cpu=0.05,
-        working_timeout=1800.0,
+        working_timeout=1800.0, opencode_service=str(tmp_path / "no-opencode.json"),
         ollama_url="", timeout=1.0, out=str(tmp_path / "out" / "agents.prom"), json=False)
     for k, v in kw.items():
         setattr(args, k, v)
