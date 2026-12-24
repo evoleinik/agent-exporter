@@ -64,7 +64,8 @@ How activity is judged:
    its local API (address and password from `~/.local/state/opencode/service.json`), which also
    tells when a permission or a form waits on you. Its `opencode run` clients add memory, not
    sessions. Codex Desktop's `app-server` is judged by the session files under its `CODEX_HOME`,
-   and shows working or your turn. Subagents count as part of their main session. A finished
+   and shows working or your turn. An exporter that runs as root skips those files and counts the
+   server as one session. Subagents count as part of their main session. A finished
    session older than `--stale-after` is history here, not stale, because it holds no memory.
 3. `codex exec` and `opencode run` without a service work until they exit.
 4. Other agents, or a session with no hook evidence: CPU use between two runs above `--active-cpu`

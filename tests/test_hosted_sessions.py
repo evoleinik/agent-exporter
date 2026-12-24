@@ -182,3 +182,16 @@ def test_opencode_session_with_a_bad_id_is_skipped(tmp_path, opencode):
     FakeProc(tmp_path / "proc").add(50, ["opencode", "serve"])
     opencode.sessions = [oc('x"} 1\ny', "", idle_for=60), oc("ses_ok", "fine", idle_for=60)]
     assert [s["name"] for s in snap_of(tmp_path, opencode)["your_turn"]] == ["fine"]
+
+
+def test_root_never_reads_codex_session_files(tmp_path, monkeypatch):
+    """A root process can still carry a CODEX_HOME that another user chose, through sudo for example."""
+    home = tmp_path / "codex-app"
+    FakeProc(tmp_path / "proc").add(60, ["codex", "app-server"], env={"CODEX_HOME": str(home)})
+    (tmp_path / "proc" / "60" / "status").write_text("Uid:\t0\t0\t0\t0\n")
+    rollout(home, "done", ["task_complete"], age=100, cwd="/w/secret")
+    monkeypatch.setattr(ae.os, "getuid", lambda: 0)
+    monkeypatch.setattr(ae.os, "geteuid", lambda: 0)
+    snap = snap_of(tmp_path, all_users=True)
+    assert sum(snap["status"].values()) == 1  # the process still counts
+    assert "secret" not in ae.render_prom(snap)

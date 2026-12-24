@@ -611,8 +611,9 @@ def snapshot(args, now: float, prev: dict) -> tuple[dict, dict]:
     for pid in group_rss:
         if procs[pid].agent != "codex" or "app-server" not in procs[pid].argv[1:]:
             continue
-        # Only our own: with --all-users, another user could point CODEX_HOME at any file.
-        if is_ours_process(args.proc, pid):
+        # CODEX_HOME comes from the process, so root must not follow it: whoever started the process
+        # could have chosen it. Anyone else can open only what the kernel already lets them.
+        if os.geteuid() != 0 and is_ours_process(args.proc, pid):
             home = read_env(args.proc, pid).get("CODEX_HOME") or os.path.expanduser("~/.codex")
             hosted[pid] = codex_sessions(home, now, args.stale_after, args.working_timeout)
 
