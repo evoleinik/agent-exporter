@@ -13,7 +13,7 @@ ollama, as a Prometheus text file that [Beszel](https://github.com/henrygd/besze
 
 *The menu bar view comes from the [BeszelBar agents fork](https://github.com/evoleinik/BeszelBar/tree/agents),
 drawn by its own code from sample data. N counts sessions that need you. T counts finished turns.
-W graphs working sessions, with a cyan median per 16 minutes.*
+W graphs working sessions, one colour per agent, with a cyan median per 16 minutes.*
 
 It reads `/proc`, the modification dates of Claude Code transcripts, small state files written by
 agent hooks, OpenCode 2's local API and ollama's local API. It never opens a Claude transcript. In
