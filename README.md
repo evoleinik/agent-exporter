@@ -9,11 +9,12 @@ working, needs you (a permission, a question, a plan to approve), your turn (fin
 your next message) or stale. It writes those counts, plus memory, runaway child processes and
 ollama, as a Prometheus text file that [Beszel](https://github.com/henrygd/beszel) can chart.
 
-![The menu bar: live CPU and RAM per machine, working agents over the last hour, 1 session needs you, 18 are your turn](docs/menu-bar.png)
+![The menu bar: live CPU and RAM per machine, working agents over the last hour, no session needs you, 26 are your turn](docs/menu-bar.png)
 
 *The menu bar view comes from the [BeszelBar agents fork](https://github.com/evoleinik/BeszelBar/tree/agents),
-drawn by its own code from sample data. N counts sessions that need you. T counts finished turns.
-W graphs working sessions, one colour per agent, with a cyan median per 16 minutes.*
+a real screenshot, enlarged six times. N counts sessions that need you. T counts finished turns.
+W graphs working sessions, one colour per agent, with a cyan 15-minute load average. Its
+number is the 1-minute load.*
 
 It reads `/proc`, the modification dates of Claude Code transcripts, small state files written by
 agent hooks, OpenCode 2's local API and ollama's local API. It never opens a Claude transcript. In
